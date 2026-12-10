@@ -1,5 +1,6 @@
 from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import MagicMock, call, patch
 
 import pytest
@@ -8,11 +9,13 @@ from vllm.config import AttentionConfig, CUDAGraphMode, KVTransferConfig
 from vllm.sequence import IntermediateTensors
 from vllm.v1.kv_cache_interface import MambaSpec, MLAAttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
+from vllm.v1.worker.gpu.eplb_utils import step_eplb_after
 
 from tests.ut.base import TestBase
 from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
 from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.worker.v2.eplb import AscendEPLBController
 
 
 @pytest.mark.parametrize("enforce_eager", [False, True])
@@ -55,6 +58,55 @@ def test_triton_warmup_follows_dummy_runs_before_capture(enforce_eager):
         expected.append(("capture",))
     expected.extend([("seed", 0), ("freeze_gc",)])
     assert events == expected
+
+
+def test_compile_or_warm_up_model_suppresses_eplb():
+    from vllm_ascend.worker.worker import NPUWorker
+
+    parallel_config = SimpleNamespace(
+        enable_eplb=True,
+        eplb_config=SimpleNamespace(policy="stair", communicator="torch_gloo", log_balancedness=False),
+    )
+    controller = AscendEPLBController(parallel_config, torch.device("cpu"))
+    state = MagicMock(should_record_tensor=torch.tensor(True), _should_record_value=True)
+    controller.state = state
+    controller._has_registered_models = True
+    events = []
+
+    def record(stage):
+        gates = (controller.suppressed, bool(state.should_record_tensor.item()), state._should_record_value)
+        events.append((stage, gates))
+        return 0
+
+    class Runner(SimpleNamespace):
+        @step_eplb_after(is_dummy=True)
+        def _dummy_run(self, size):
+            record(size)
+
+    compilation_config = SimpleNamespace(
+        compile_sizes=[2, 4], cudagraph_mode=CUDAGraphMode.NONE, get_compile_ranges=lambda: [], compilation_time=0.0
+    )
+    worker = SimpleNamespace(
+        vllm_config=SimpleNamespace(compilation_config=compilation_config),
+        model_config=SimpleNamespace(enforce_eager=False, seed=0),
+        cache_config=SimpleNamespace(kv_cache_memory_bytes=1),
+        model_runner=Runner(eplb=controller, is_pooling_model=True, capture_model=lambda: record("capture_model")),
+    )
+    with (
+        patch("vllm_ascend.model_executor.warmup.kernel_warmup.kernel_warmup", lambda _: record("kernel_warmup")),
+        patch("vllm_ascend.worker.worker.get_current_hardware_profile") as profile,
+        patch("vllm_ascend.worker.worker.get_ascend_config", return_value=SimpleNamespace(enable_cpu_binding=False)),
+        patch("vllm_ascend.worker.worker.set_random_seed"),
+        patch("vllm_ascend.worker.worker.freeze_gc_heap"),
+    ):
+        profile.return_value.supports.return_value = False
+        NPUWorker.compile_or_warm_up_model(cast(NPUWorker, worker))
+
+    assert events == [(stage, (True, False, False)) for stage in (4, 2, "kernel_warmup", "capture_model")]
+    state.step.assert_not_called()
+    assert controller.suppressed is False
+    assert state.should_record_tensor.item() is True
+    assert state._should_record_value is True
 
 
 def test_triton_warmup_failure_prevents_capture():

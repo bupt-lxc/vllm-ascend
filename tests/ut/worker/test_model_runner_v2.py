@@ -37,6 +37,7 @@ from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAImpl
 from vllm_ascend.model_executor.offloader import AscendPrefetchOffloader
 from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.worker.v2.eplb import AscendEPLBController
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
@@ -488,6 +489,35 @@ def test_capture_model_uses_ascend_context_and_encoder_update_stream():
     parent_capture.assert_called_once_with()
     cuda_wrapper.assert_called_once_with()
     switch.assert_called_once_with()
+
+
+def test_capture_model_suppresses_eplb():
+    runner = NPUModelRunner.__new__(NPUModelRunner)
+    parallel_config = SimpleNamespace(
+        enable_eplb=True,
+        eplb_config=SimpleNamespace(policy="stair", communicator="torch_gloo"),
+    )
+    controller = AscendEPLBController(parallel_config, torch.device("cpu"))
+    state = MagicMock(should_record_tensor=torch.tensor(True), _should_record_value=True)
+    runner.eplb = controller
+    controller.state = state
+
+    def capture_model(self, *, profile_only=False):
+        assert controller.suppressed is True
+        assert state.should_record_tensor.item() is False
+        assert state._should_record_value is False
+        return 42
+
+    with (
+        patch.object(GPUModelRunner, "capture_model", capture_model),
+        patch("vllm_ascend.worker.v2.model_runner.torch_cuda_wrapper", nullcontext),
+        patch("vllm_ascend.worker.v2.model_runner.communicator_switch", nullcontext),
+    ):
+        assert runner.capture_model() == 42
+
+    assert controller.suppressed is False
+    assert state.should_record_tensor.item() is True
+    assert state._should_record_value is True
 
 
 @pytest.mark.parametrize("prefill_runs_as_decode", [False, True])
