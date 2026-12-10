@@ -605,6 +605,41 @@ def _patch_explicit_transfer_execution() -> None:
         _async_worker.transfer_layer = _wrap_async_transfer(original_async_transfer)
 
 
+def _is_async_cycle_stale(state: Any, reset_epoch: int) -> bool:
+    stop_async = getattr(state, "_stop_async", None)
+    return getattr(state, "ft_reset_epoch", 0) != reset_epoch or (stop_async is not None and stop_async.is_set())
+
+
+def _sync_continue_migration(state: Any, model_state: Any, eplb_cpu_group: Any, reset_epoch: int) -> bool:
+    if _is_async_cycle_stale(state, reset_epoch):
+        return False
+    flag = torch.tensor(
+        [int(model_state.rebalanced and not _is_async_cycle_stale(state, reset_epoch))], dtype=torch.int32, device="cpu"
+    )
+    torch.distributed.all_reduce(flag, group=eplb_cpu_group)
+    if int(flag.item()) != eplb_cpu_group.size():
+        if getattr(state, "ft_reset_epoch", 0) == reset_epoch:
+            for cancelled_model in state.model_states.values():
+                cancelled_model.rebalanced = False
+        return False
+    return True
+
+
+def _publish_and_wait_layer_result(
+    state: Any, model_state: Any, result: _AscendAsyncLayerResult, stream: Any, reset_epoch: int
+) -> bool:
+    if _is_async_cycle_stale(state, reset_epoch):
+        return False
+    model_state.pending_result = result
+    if _is_async_cycle_stale(state, reset_epoch):
+        if model_state.pending_result is result:
+            model_state.pending_result = None
+        return False
+    result.consumed_event.wait(stream=stream)
+    assert model_state.pending_result is None
+    return not _is_async_cycle_stale(state, reset_epoch)
+
+
 def _wrap_async_worker(original_worker):
     worker_signature = signature(original_worker)
     worker_stream_parameter = "stream" if "stream" in worker_signature.parameters else "cuda_stream"
@@ -612,133 +647,28 @@ def _wrap_async_worker(original_worker):
     transfer_stream_parameter = "stream" if "stream" in transfer_signature.parameters else "cuda_stream"
 
     def _run(state, stream, is_profile):
-        rank = _async_worker.get_eplb_group().device_group.rank()
-        while state.wait_for_rearrangement(stream):
-            eplb_group = _async_worker.get_eplb_group().device_group
-            eplb_cpu_group = _async_worker.get_eplb_group().cpu_group
-            for model_state in state.model_states.values():
-                model_state.communicator.set_stream(stream)
-                previous_consumed_event = None
-                with stream if stream is not None else nullcontext():
-                    old_mapping = model_state.physical_to_logical_map.cpu()
-                new_mapping = _async_worker.run_rebalance_experts(model_state, state, old_mapping, stream)
-                if old_mapping.shape != new_mapping.shape:
-                    raise ValueError("EPLB planner changed the mapping shape")
-                changed_layers = torch.nonzero((old_mapping != new_mapping).any(dim=1)).flatten().tolist()
-                if not changed_layers:
-                    flag = torch.tensor([int(model_state.rebalanced)], dtype=torch.int32, device="cpu")
-                    torch.distributed.all_reduce(flag, group=eplb_cpu_group)
-                    if int(flag.item()) != eplb_cpu_group.size():
-                        model_state.rebalanced = False
-                        continue
-                    consumed_event = _async_worker.CpuGpuEvent()
-                    model_state.pending_result = _AscendAsyncLayerResult(
-                        layer_idx=None,
-                        new_physical_to_logical_map=None,
-                        new_logical_to_physical_map=None,
-                        new_logical_replica_count=None,
-                        transfer_metadata=None,
-                        consumed_event=consumed_event,
-                        is_last_result=True,
-                    )
-                    consumed_event.wait(stream=stream)
-                    assert model_state.pending_result is None
-                    continue
-
-                # Pinning may replace the tensor, and the foreground clears the
-                # communicator's target before acknowledging the last result.
-                cycle_target = new_mapping
-                new_mapping, new_logical_map, new_replica_count = _prepare_commit_maps(
-                    model_state,
-                    new_mapping,
-                )
-
-                for index, layer_idx in enumerate(changed_layers):
-                    flag = torch.tensor([int(model_state.rebalanced)], dtype=torch.int32, device="cpu")
-                    torch.distributed.all_reduce(flag, group=eplb_cpu_group)
-                    if int(flag.item()) != eplb_cpu_group.size():
-                        model_state.rebalanced = False
-                        break
-                    transfer_kwargs = {
-                        "old_layer_indices": old_mapping[layer_idx],
-                        "new_layer_indices": new_mapping[layer_idx],
-                        "expert_weights": model_state.model.expert_weights[layer_idx],
-                        "expert_weights_buffer": model_state.expert_buffer,
-                        "communicator": model_state.communicator,
-                        "ep_group": eplb_group,
-                        "is_profile": is_profile,
-                        "layer_idx": layer_idx,
-                        transfer_stream_parameter: stream,
-                    }
-                    communicator = model_state.communicator
-                    if isinstance(communicator, AscendHixlEplbCommunicator):
-                        communicator.set_consumed_event(previous_consumed_event)
-                    try:
-                        metadata = _async_worker.transfer_layer(**transfer_kwargs)
-                    finally:
-                        if isinstance(communicator, AscendHixlEplbCommunicator):
-                            communicator.set_consumed_event(None)
-                    with gpu_sync_allowed():
-                        stream.synchronize()
-                    consumed_event = _async_worker.CpuGpuEvent()
-                    model_state.pending_result = _AscendAsyncLayerResult(
-                        layer_idx=layer_idx,
-                        new_physical_to_logical_map=new_mapping[layer_idx],
-                        new_logical_to_physical_map=new_logical_map[layer_idx],
-                        new_logical_replica_count=new_replica_count[layer_idx],
-                        transfer_metadata=metadata,
-                        consumed_event=consumed_event,
-                        is_last_result=index == len(changed_layers) - 1,
-                    )
-                    consumed_event.wait(stream=stream)
-                    assert model_state.pending_result is None
-                    if isinstance(communicator, AscendHixlEplbCommunicator):
-                        # record() replaces the underlying event. Capture it only
-                        # after wait() has observed the foreground acknowledgement.
-                        previous_consumed_event = consumed_event._event
-                    if index == len(changed_layers) - 1:
-                        # On both supported lanes, the last workspace move may
-                        # use upstream's helper instead of the wrapped commit
-                        # path, so report completion from this worker.
-                        if rank == 0:
-                            if not _has_explicit_sources(cycle_target):
-                                logger.info(
-                                    "%s: model=%s",
-                                    ASYNC_EPLB_CYCLE_COMMITTED_LOG,
-                                    model_state.model_name,
-                                )
-                            else:
-                                source_ranks = np.asarray(cycle_target.source_rank_ids)
-                                destination_ranks = np.arange(source_ranks.shape[-2])[None, :, None]
-                                rank_transfers = np.count_nonzero(source_ranks != destination_ranks)
-                                imbalance = getattr(cycle_target, "predicted_imbalance_summary", None)
-                                rank_node_ids = getattr(cycle_target, "rank_node_ids", None)
-                                if imbalance is None or rank_node_ids is None:
-                                    logger.info(
-                                        "%s: model=%s rank_transfers=%d",
-                                        ASYNC_EPLB_CYCLE_COMMITTED_LOG,
-                                        model_state.model_name,
-                                        rank_transfers,
-                                    )
-                                else:
-                                    rank_node_ids = np.asarray(rank_node_ids)
-                                    cross_node_transfers = np.count_nonzero(
-                                        rank_node_ids[source_ranks] != rank_node_ids[destination_ranks]
-                                    )
-                                    mean_before, p95_before, mean_after, p95_after = imbalance
-                                    logger.info(
-                                        "%s: model=%s mean=%.4f->%.4f p95=%.4f->%.4f changed_layers=%d "
-                                        "rank_transfers=%d cross_node_transfers=%d",
-                                        ASYNC_EPLB_CYCLE_COMMITTED_LOG,
-                                        model_state.model_name,
-                                        mean_before,
-                                        mean_after,
-                                        p95_before,
-                                        p95_after,
-                                        len(changed_layers),
-                                        rank_transfers,
-                                        cross_node_transfers,
-                                    )
+        while True:
+            try:
+                if not state.wait_for_rearrangement(stream):
+                    return
+                _run_cycle(state, stream, is_profile, transfer_stream_parameter)
+            except Exception as error:
+                # HIXL sessions hold shared RDMA registrations and must fail fatally.
+                if state._hixl_session is not None:
+                    raise
+                stop_async = getattr(state, "_stop_async", None)
+                if stop_async is not None and stop_async.is_set():
+                    return
+                policy_error_cls = getattr(_async_worker, "EplbPolicyProcessError", None)
+                ft_enabled = bool(getattr(getattr(state, "parallel_config", None), "enable_fault_tolerance", False))
+                if not ft_enabled or (policy_error_cls is not None and isinstance(error, policy_error_cls)):
+                    raise
+                try:
+                    rank = _async_worker.get_eplb_group().device_group.rank()
+                except Exception:
+                    rank = -1
+                # Keep the thread alive under fault tolerance so EPLB resumes after recovery.
+                logger.exception("async loop error (Rank %d); continuing under fault tolerance", rank)
 
     @wraps(original_worker)
     def _transfer_run_periodically(*args, **kwargs):
@@ -763,6 +693,135 @@ def _wrap_async_worker(original_worker):
 
     setattr(_transfer_run_periodically, _PATCH_MARKER, True)
     return _transfer_run_periodically
+
+
+def _run_cycle(state, stream, is_profile, transfer_stream_parameter: str):
+    reset_epoch = getattr(state, "ft_reset_epoch", 0)
+    eplb_group = _async_worker.get_eplb_group().device_group
+    eplb_cpu_group = _async_worker.get_eplb_group().cpu_group
+    rank = eplb_group.rank()
+    for model_state in state.model_states.values():
+        if _is_async_cycle_stale(state, reset_epoch):
+            return
+        model_state.communicator.set_stream(stream)
+        previous_consumed_event = None
+        with stream if stream is not None else nullcontext():
+            old_mapping = model_state.physical_to_logical_map.cpu()
+        new_mapping = _async_worker.run_rebalance_experts(model_state, state, old_mapping, stream)
+        if _is_async_cycle_stale(state, reset_epoch):
+            return
+        if old_mapping.shape != new_mapping.shape:
+            raise ValueError("EPLB planner changed the mapping shape")
+        changed_layers = torch.nonzero((old_mapping != new_mapping).any(dim=1)).flatten().tolist()
+        if not changed_layers:
+            if not _sync_continue_migration(state, model_state, eplb_cpu_group, reset_epoch):
+                return
+            consumed_event = _async_worker.CpuGpuEvent()
+            result = _AscendAsyncLayerResult(
+                layer_idx=None,
+                new_physical_to_logical_map=None,
+                new_logical_to_physical_map=None,
+                new_logical_replica_count=None,
+                transfer_metadata=None,
+                consumed_event=consumed_event,
+                is_last_result=True,
+            )
+            if not _publish_and_wait_layer_result(state, model_state, result, stream, reset_epoch):
+                return
+            continue
+
+        # Pinning may replace the tensor, and the foreground clears the
+        # communicator's target before acknowledging the last result.
+        cycle_target = new_mapping
+        new_mapping, new_logical_map, new_replica_count = _prepare_commit_maps(
+            model_state,
+            new_mapping,
+        )
+
+        for index, layer_idx in enumerate(changed_layers):
+            if not _sync_continue_migration(state, model_state, eplb_cpu_group, reset_epoch):
+                return
+            transfer_kwargs = {
+                "old_layer_indices": old_mapping[layer_idx],
+                "new_layer_indices": new_mapping[layer_idx],
+                "expert_weights": model_state.model.expert_weights[layer_idx],
+                "expert_weights_buffer": model_state.expert_buffer,
+                "communicator": model_state.communicator,
+                "ep_group": eplb_group,
+                "is_profile": is_profile,
+                "layer_idx": layer_idx,
+                transfer_stream_parameter: stream,
+            }
+            communicator = model_state.communicator
+            if isinstance(communicator, AscendHixlEplbCommunicator):
+                communicator.set_consumed_event(previous_consumed_event)
+            try:
+                metadata = _async_worker.transfer_layer(**transfer_kwargs)
+            finally:
+                if isinstance(communicator, AscendHixlEplbCommunicator):
+                    communicator.set_consumed_event(None)
+            with gpu_sync_allowed():
+                stream.synchronize()
+            consumed_event = _async_worker.CpuGpuEvent()
+            result = _AscendAsyncLayerResult(
+                layer_idx=layer_idx,
+                new_physical_to_logical_map=new_mapping[layer_idx],
+                new_logical_to_physical_map=new_logical_map[layer_idx],
+                new_logical_replica_count=new_replica_count[layer_idx],
+                transfer_metadata=metadata,
+                consumed_event=consumed_event,
+                is_last_result=index == len(changed_layers) - 1,
+            )
+            if not _publish_and_wait_layer_result(state, model_state, result, stream, reset_epoch):
+                return
+            if isinstance(communicator, AscendHixlEplbCommunicator):
+                # record() replaces the underlying event. Capture it only
+                # after wait() has observed the foreground acknowledgement.
+                previous_consumed_event = consumed_event._event
+            if index == len(changed_layers) - 1 and rank == 0:
+                # On both supported lanes, the last workspace move may
+                # use upstream's helper instead of the wrapped commit
+                # path, so report completion from this worker.
+                _log_async_cycle_committed(model_state, cycle_target, len(changed_layers))
+
+
+def _log_async_cycle_committed(model_state, cycle_target, num_changed_layers):
+    if not _has_explicit_sources(cycle_target):
+        logger.info(
+            "%s: model=%s",
+            ASYNC_EPLB_CYCLE_COMMITTED_LOG,
+            model_state.model_name,
+        )
+    else:
+        source_ranks = np.asarray(cycle_target.source_rank_ids)
+        destination_ranks = np.arange(source_ranks.shape[-2])[None, :, None]
+        rank_transfers = np.count_nonzero(source_ranks != destination_ranks)
+        imbalance = getattr(cycle_target, "predicted_imbalance_summary", None)
+        rank_node_ids = getattr(cycle_target, "rank_node_ids", None)
+        if imbalance is None or rank_node_ids is None:
+            logger.info(
+                "%s: model=%s rank_transfers=%d",
+                ASYNC_EPLB_CYCLE_COMMITTED_LOG,
+                model_state.model_name,
+                rank_transfers,
+            )
+        else:
+            rank_node_ids = np.asarray(rank_node_ids)
+            cross_node_transfers = np.count_nonzero(rank_node_ids[source_ranks] != rank_node_ids[destination_ranks])
+            mean_before, p95_before, mean_after, p95_after = imbalance
+            logger.info(
+                "%s: model=%s mean=%.4f->%.4f p95=%.4f->%.4f changed_layers=%d "
+                "rank_transfers=%d cross_node_transfers=%d",
+                ASYNC_EPLB_CYCLE_COMMITTED_LOG,
+                model_state.model_name,
+                mean_before,
+                mean_after,
+                p95_before,
+                p95_after,
+                num_changed_layers,
+                rank_transfers,
+                cross_node_transfers,
+            )
 
 
 def _move_changed_layer_to_workspace(model_state, ep_rank: int) -> None:

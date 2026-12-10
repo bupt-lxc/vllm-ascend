@@ -3,6 +3,7 @@
 
 import sys
 from contextlib import contextmanager
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -684,6 +685,188 @@ def test_async_worker_logs_cycle_statistics_after_consumption(monkeypatch, rank,
         assert messages == [first_message, prefix]
         assert call_order == [0, 1, "log", 0, 1, "log"]
     assert not hasattr(communicator, patch_eplb._EXPLICIT_TRANSFER_TARGET_ATTR)
+
+
+@pytest.fixture
+def ft_async_worker(monkeypatch):
+    mapping = torch.tensor([[0, 1], [0, 1]])
+    model_state = SimpleNamespace(
+        communicator=MagicMock(),
+        physical_to_logical_map=mapping,
+        logical_to_physical_map=torch.empty((2, 2, 1), dtype=torch.int32),
+        model=SimpleNamespace(expert_weights=[[object()], [object()]]),
+        model_name="model",
+        expert_buffer=[object()],
+        rebalanced=True,
+        pending_result=None,
+    )
+    state = AscendEplbState.__new__(AscendEplbState)
+    state._hixl_session = None
+    state._stop_async = Event()
+    state.ft_reset_epoch = 0
+    state.parallel_config = SimpleNamespace(enable_fault_tolerance=True)
+    state.model_states = {"model": model_state}
+    group = SimpleNamespace(device_group=SimpleNamespace(rank=lambda: 0), cpu_group=SimpleNamespace(size=lambda: 1))
+    monkeypatch.setattr(patch_eplb._async_worker, "get_eplb_group", lambda: group)
+    all_reduce = MagicMock()
+    monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
+
+    def original_worker(state, stream, is_profile=False):
+        raise AssertionError("Ascend state must use the patched worker")
+
+    return patch_eplb._wrap_async_worker(original_worker), state, model_state, group, all_reduce
+
+
+@pytest.mark.parametrize(
+    ("ft_enabled", "policy_error", "has_hixl", "stopping"),
+    [
+        (True, False, False, False),
+        (False, False, False, False),
+        (True, True, False, False),
+        (True, False, True, False),
+        (True, False, False, True),
+        (True, False, True, True),
+    ],
+)
+def test_async_worker_survives_non_fatal_error_under_fault_tolerance(
+    monkeypatch, ft_async_worker, ft_enabled, policy_error, has_hixl, stopping
+):
+    class PolicyError(RuntimeError):
+        pass
+
+    worker, state, model_state, _, _ = ft_async_worker
+    state.parallel_config.enable_fault_tolerance = ft_enabled
+    if has_hixl:
+        state._hixl_session = SimpleNamespace(_error=None, _usable=True)
+    wait_for_rearrangement = MagicMock(side_effect=[True, True, False])
+    state.wait_for_rearrangement = wait_for_rearrangement
+    error = (PolicyError if policy_error else RuntimeError)("transfer failed")
+    target = model_state.physical_to_logical_map.clone()
+    target[0] = target[0].flip(0)
+
+    def transfer_layer(**_kwargs):
+        if transfer.call_count == 1:
+            if stopping:
+                state._stop_async.set()
+            raise error
+        return object()
+
+    transfer = MagicMock(side_effect=transfer_layer)
+    log_error = MagicMock()
+    monkeypatch.setattr(patch_eplb._async_worker, "EplbPolicyProcessError", PolicyError, raising=False)
+    monkeypatch.setattr(patch_eplb._async_worker, "run_rebalance_experts", lambda *_args: target)
+    monkeypatch.setattr(patch_eplb._async_worker, "transfer_layer", transfer)
+    monkeypatch.setattr(patch_eplb.logger, "exception", log_error)
+
+    def consume_result(*, stream):
+        result = model_state.pending_result
+        model_state.physical_to_logical_map[result.layer_idx].copy_(result.new_physical_to_logical_map)
+        model_state.rebalanced = False
+        model_state.pending_result = None
+
+    monkeypatch.setattr(patch_eplb._async_worker, "CpuGpuEvent", lambda: SimpleNamespace(wait=consume_result))
+    if ft_enabled and not policy_error and not has_hixl:
+        worker(state, MagicMock())
+        if stopping:
+            wait_for_rearrangement.assert_called_once()
+            log_error.assert_not_called()
+        else:
+            assert torch.equal(model_state.physical_to_logical_map, target)
+            assert model_state.pending_result is None
+            assert not model_state.rebalanced
+    else:
+        with pytest.raises(type(error)) as failure:
+            worker(state, MagicMock())
+        assert failure.value is error
+        assert transfer.call_count == 1
+        if has_hixl:
+            assert state._hixl_session._error is error
+            assert not state._hixl_session._usable
+
+
+@pytest.mark.parametrize(
+    ("reset_stage", "changed_layers"),
+    [
+        ("plan", 2),
+        ("transfer", 2),
+        ("consume", 2),
+        ("consume", 1),
+        ("consume", 0),
+        ("coordinated_stop", 2),
+        ("coordinated_stop", 0),
+        ("publish", 2),
+        ("publish_stop", 2),
+    ],
+)
+def test_async_worker_aborts_stale_cycle_on_ft_reset_epoch(monkeypatch, ft_async_worker, reset_stage, changed_layers):
+    worker, state, model_state, group, all_reduce = ft_async_worker
+    cycles = iter([True, False])
+    state.wait_for_rearrangement = lambda _stream: next(cycles)
+    old_group = group.cpu_group
+    coordinated_stop = reset_stage == "coordinated_stop"
+    if coordinated_stop:
+        old_group.size = lambda: 2
+    target = model_state.physical_to_logical_map.clone()
+    target[:changed_layers] = target[:changed_layers].flip(1)
+
+    def reset():
+        state.ft_reset_epoch += 1
+        if reset_stage != "plan":
+            group.cpu_group = SimpleNamespace(size=lambda: 1)
+
+    class PublishRaceModel(SimpleNamespace):
+        def __setattr__(self, name, value):
+            super().__setattr__(name, value)
+            if name == "pending_result" and value is not None:
+                if reset_stage == "publish":
+                    reset()
+                else:
+                    state._stop_async.set()
+
+    state.model_states["next_model"] = SimpleNamespace(**vars(model_state))
+    if reset_stage in ("publish", "publish_stop"):
+        model_state = state.model_states["model"] = PublishRaceModel(**vars(model_state))
+
+    def rebalance(*_args):
+        if reset_stage == "plan":
+            reset()
+        return target
+
+    def transfer_layer(**kwargs):
+        if reset_stage == "transfer":
+            reset()
+        return object()
+
+    def consume_result(*, stream):
+        assert model_state.pending_result.layer_idx == (0 if changed_layers else None)
+        model_state.pending_result = None
+        reset()
+
+    consume = MagicMock(side_effect=consume_result)
+    planner = MagicMock(side_effect=rebalance)
+    prepare_commit_maps = MagicMock(wraps=patch_eplb._prepare_commit_maps)
+    log_info = MagicMock()
+    monkeypatch.setattr(patch_eplb._async_worker, "run_rebalance_experts", planner)
+    monkeypatch.setattr(patch_eplb._async_worker, "transfer_layer", transfer_layer)
+    monkeypatch.setattr(patch_eplb._async_worker, "CpuGpuEvent", lambda: SimpleNamespace(wait=consume))
+    monkeypatch.setattr(patch_eplb, "_prepare_commit_maps", prepare_commit_maps)
+    monkeypatch.setattr(patch_eplb.logger, "info", log_info)
+
+    worker(state, MagicMock())
+
+    assert state.ft_reset_epoch == int(reset_stage not in ("coordinated_stop", "publish_stop"))
+    assert state._stop_async.is_set() == (reset_stage == "publish_stop")
+    assert model_state.pending_result is None
+    assert all(model.rebalanced == (not coordinated_stop) for model in state.model_states.values())
+    assert consume.call_count == int(reset_stage == "consume")
+    assert planner.call_count == 1
+    assert [call.kwargs["group"] for call in all_reduce.call_args_list] == (
+        [] if reset_stage == "plan" else [old_group]
+    )
+    if reset_stage == "plan":
+        assert group.cpu_group is old_group
+        prepare_commit_maps.assert_not_called()
+    log_info.assert_not_called()
 
 
 @pytest.mark.parametrize("fail_transfer", [False, True])

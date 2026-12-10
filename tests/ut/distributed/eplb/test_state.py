@@ -3,6 +3,7 @@
 
 import json
 import threading
+from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -101,6 +102,54 @@ def test_result_readiness_defers_incomplete_transfer(monkeypatch):
     assert model_state._eplb_foreground_wait_ms >= 0
     assert model_state._eplb_migration_span_steps == 3
     assert model_state._eplb_migration_deferred_steps == 2
+
+
+def test_pipelined_readiness_and_drain_discard_stale_ft_epoch_work(monkeypatch):
+    old_group = SimpleNamespace(size=lambda: 2)
+    new_group = SimpleNamespace(size=lambda: 2)
+    group = SimpleNamespace(cpu_group=old_group)
+    monkeypatch.setattr(eplb_state, "get_ep_group", lambda: group)
+    stale_work, new_work, current_work = MagicMock(), MagicMock(), MagicMock()
+    new_works = iter((new_work, current_work))
+
+    def reduce_readiness(flag, *, group, async_op):
+        if group is old_group:
+            flag.fill_(2)
+            return stale_work
+        return next(new_works)
+
+    all_reduce = MagicMock(side_effect=reduce_readiness)
+    monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
+    model_state = SimpleNamespace(pending_result=None, rebalanced=False)
+    state = AscendEplbState.__new__(AscendEplbState)
+    state._hixl_session = None
+    state._close_error = None
+    state.async_worker = None
+    state.is_async = True
+    state.ft_reset_epoch = 0
+    state.model_states = {"model": model_state}
+
+    assert not state._all_ranks_result_ready(model_state)
+    state.ft_reset_epoch += 1
+    group.cpu_group = new_group
+    assert not state._all_ranks_result_ready(model_state)
+    stale_work.wait.assert_not_called()
+    assert [call.kwargs for call in all_reduce.call_args_list] == [
+        {"group": old_group, "async_op": True},
+        {"group": new_group, "async_op": True},
+    ]
+    assert model_state._eplb_ready_epoch == state.ft_reset_epoch
+
+    state.ft_reset_epoch += 1
+    state.drain_async()
+    new_work.wait.assert_not_called()
+    assert not hasattr(model_state, "_eplb_ready_work")
+    assert not hasattr(model_state, "_eplb_ready_flag")
+    assert not hasattr(model_state, "_eplb_ready_epoch")
+
+    assert not state._all_ranks_result_ready(model_state)
+    state.drain_async()
+    current_work.wait.assert_called_once_with(timeout=timedelta(seconds=eplb_state._EPLB_CLOSE_TIMEOUT_SECONDS))
 
 
 def test_configured_upstream_policy_registration_is_scoped():

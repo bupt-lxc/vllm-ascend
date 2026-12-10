@@ -939,12 +939,15 @@ class AscendEplbState(_eplb_state.EplbState):
         if not self.is_async:
             return
         deadline = time.monotonic() + _EPLB_CLOSE_TIMEOUT_SECONDS
+        current_epoch = getattr(self, "ft_reset_epoch", 0)
         for model_state in self.model_states.values():
             work = getattr(model_state, "_eplb_ready_work", None)
             if work is not None:
-                work.wait(timeout=timedelta(seconds=_EPLB_CLOSE_TIMEOUT_SECONDS))
+                if getattr(model_state, "_eplb_ready_epoch", 0) == current_epoch:
+                    work.wait(timeout=timedelta(seconds=_EPLB_CLOSE_TIMEOUT_SECONDS))
                 del model_state._eplb_ready_work
                 del model_state._eplb_ready_flag
+                vars(model_state).pop("_eplb_ready_epoch", None)
             while model_state.rebalanced:
                 _raise_if_async_worker_stopped(self)
                 if time.monotonic() >= deadline:
@@ -976,18 +979,23 @@ class AscendEplbState(_eplb_state.EplbState):
             model_state._eplb_migration_deferred_steps = getattr(model_state, "_eplb_migration_deferred_steps", 0) + 1
         return ready
 
-    @staticmethod
-    def _poll_pipelined_readiness(model_state: Any, group: Any) -> bool:
+    def _poll_pipelined_readiness(self, model_state: Any, group: Any) -> bool:
+        reset_epoch = getattr(self, "ft_reset_epoch", 0)
         previous_work = getattr(model_state, "_eplb_ready_work", None)
         if previous_work is not None:
-            wait_started_at = time.perf_counter()
-            previous_work.wait()
-            ready = int(model_state._eplb_ready_flag.item()) == group.size()
-            model_state._eplb_foreground_wait_ms = (
-                getattr(model_state, "_eplb_foreground_wait_ms", 0.0) + (time.perf_counter() - wait_started_at) * 1000
-            )
+            ready = False
+            # Drop pre-recovery readiness handles instead of waiting on replaced groups.
+            if getattr(model_state, "_eplb_ready_epoch", 0) == reset_epoch:
+                wait_started_at = time.perf_counter()
+                previous_work.wait()
+                ready = int(model_state._eplb_ready_flag.item()) == group.size()
+                model_state._eplb_foreground_wait_ms = (
+                    getattr(model_state, "_eplb_foreground_wait_ms", 0.0)
+                    + (time.perf_counter() - wait_started_at) * 1000
+                )
             del model_state._eplb_ready_work
             del model_state._eplb_ready_flag
+            vars(model_state).pop("_eplb_ready_epoch", None)
             if ready:
                 return True
 
@@ -999,6 +1007,7 @@ class AscendEplbState(_eplb_state.EplbState):
         work = torch.distributed.all_reduce(flag, group=group, async_op=True)
         model_state._eplb_ready_flag = flag
         model_state._eplb_ready_work = work
+        model_state._eplb_ready_epoch = reset_epoch
         return False
 
     def update_mapping(self, model_config, expanded_physical_to_logical: torch.Tensor) -> None:
