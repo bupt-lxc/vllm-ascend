@@ -26,6 +26,7 @@ from vllm_ascend.lora.fused_moe import (
     _recover_moe_lora_routing_all2all,
     _recover_moe_lora_routing_allgather,
     all2all_lora_indices,
+    has_active_or_distributed_lora,
     has_lora,
     moe_lora_apply_w2,
     moe_lora_apply_w13,
@@ -114,14 +115,16 @@ def test_set_mapping_publishes_context_on_base_layer() -> None:
     base_layer.set_lora_context.assert_called_once_with(context)
 
 
-def test_build_lora_context_propagates_ep_flag() -> None:
+@pytest.mark.parametrize("dp_size,pcp_size", [(1, 1), (2, 1), (1, 2)])
+def test_build_lora_context_propagates_ep_flag(dp_size: int, pcp_size: int) -> None:
     with (
         patch("vllm_ascend.lora.fused_moe._assert_ascend_moe_lora_supported"),
         patch("vllm_ascend.lora.fused_moe._get_lora_device", return_value=torch.device("cpu")),
     ):
         layer = _make_base_layer(use_ep=True)
         layer.moe_config.moe_parallel_config.ep_rank = 3
-        layer.moe_config.moe_parallel_config.dp_size = 2
+        layer.moe_config.moe_parallel_config.dp_size = dp_size
+        layer.moe_config.moe_parallel_config.pcp_size = pcp_size
         wrapper = AscendFusedMoEWithLoRA(layer)
     context = MoELoRAContext(**{field.name: Mock() for field in fields(MoELoRAContext) if field.init})
     with patch.object(FusedMoEWithLoRA, "_build_lora_context", return_value=context):
@@ -129,7 +132,7 @@ def test_build_lora_context_propagates_ep_flag() -> None:
     assert isinstance(out, MoELoRAContext)
     assert all(getattr(out, field.name) is getattr(context, field.name) for field in fields(MoELoRAContext))
     assert out.use_ep is True
-    assert (out.ep_rank, out.dp_size) == (3, 2)
+    assert (out.ep_rank, out.dp_size, out.pcp_size) == (3, dp_size, pcp_size)
 
 
 @pytest.mark.parametrize("wrapper_cls", [AscendFusedMoEWithLoRA, AscendFusedMoE3DWithLoRA])
@@ -336,9 +339,23 @@ def test_all2all_routing_rejects_misaligned_metadata() -> None:
 
 
 def test_has_lora_follows_batch_metadata() -> None:
+    base = SimpleNamespace(dp_size=1, pcp_size=1, punica_wrapper=SimpleNamespace(no_lora=True))
+    active = SimpleNamespace(dp_size=1, pcp_size=1, punica_wrapper=SimpleNamespace(no_lora=False))
+    pcp_base = SimpleNamespace(dp_size=1, pcp_size=2, punica_wrapper=SimpleNamespace(no_lora=True))
+    pcp_active = SimpleNamespace(dp_size=1, pcp_size=2, punica_wrapper=SimpleNamespace(no_lora=False))
+    dp_base = SimpleNamespace(dp_size=2, pcp_size=1, punica_wrapper=SimpleNamespace(no_lora=True))
+    mock_base = Mock(punica_wrapper=SimpleNamespace(no_lora=True))
     assert not has_lora(None)
-    assert not has_lora(SimpleNamespace(punica_wrapper=SimpleNamespace(no_lora=True)))
-    assert has_lora(SimpleNamespace(punica_wrapper=SimpleNamespace(no_lora=False)))
+    assert not has_lora(base)
+    assert not has_lora(pcp_base)
+    assert has_lora(active)
+    assert not has_active_or_distributed_lora(None)
+    assert not has_active_or_distributed_lora(base)
+    assert not has_active_or_distributed_lora(mock_base)
+    assert has_active_or_distributed_lora(active)
+    assert has_active_or_distributed_lora(pcp_base)
+    assert has_active_or_distributed_lora(pcp_active)
+    assert has_active_or_distributed_lora(dp_base)
 
 
 def test_reset_lora_indices_drops_only_present_fields() -> None:

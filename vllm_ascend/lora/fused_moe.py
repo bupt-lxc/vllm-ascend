@@ -61,6 +61,27 @@ def has_lora(lora_context) -> bool:
     return lora_context is not None and not lora_context.punica_wrapper.no_lora
 
 
+def _is_distributed_lora(lora_context) -> bool:
+    dp_size = getattr(lora_context, "dp_size", 1)
+    pcp_size = getattr(lora_context, "pcp_size", 1)
+    return (isinstance(dp_size, int) and dp_size > 1) or (isinstance(pcp_size, int) and pcp_size > 1)
+
+
+def has_active_or_distributed_lora(lora_context) -> bool:
+    """Return whether quantized MoE dispatch and MLP must stay on the LoRA path.
+
+    When Data Parallelism (DP) or Prefill Context Parallelism (PCP) is enabled,
+    all ranks must use the same unquantized dispatch and LoRA MLP path even if
+    the local batch has no active adapter, so peers do not diverge on scale
+    collectives or skip remote adapter deltas.
+    """
+    if lora_context is None:
+        return False
+    if _is_distributed_lora(lora_context):
+        return True
+    return has_lora(lora_context)
+
+
 def reset_lora_indices(lora_context) -> None:
     for field in _MOE_LORA_INDEX_FIELDS:
         if hasattr(lora_context, field):
@@ -417,6 +438,7 @@ class AscendMoELoRAContext(MoELoRAContext):
     exchanged_lora_indices: torch.Tensor | None = None
     ep_rank: int = 0
     dp_size: int = 1
+    pcp_size: int = 1
 
 
 class AscendFusedMoEWithLoRA(FusedMoEWithLoRA):
@@ -493,7 +515,11 @@ class AscendFusedMoEWithLoRA(FusedMoEWithLoRA):
         upstream_fields = {field.name: getattr(lora_context, field.name) for field in fields(MoELoRAContext)}
         parallel = self.moe_config.moe_parallel_config
         return AscendMoELoRAContext(
-            **upstream_fields, use_ep=parallel.use_ep, ep_rank=parallel.ep_rank, dp_size=parallel.dp_size
+            **upstream_fields,
+            use_ep=parallel.use_ep,
+            ep_rank=parallel.ep_rank,
+            dp_size=getattr(parallel, "dp_size", 1),
+            pcp_size=getattr(parallel, "pcp_size", 1),
         )
 
     # ------------------------------------------------------------------
