@@ -578,14 +578,25 @@ class _HixlSession:
     def _connect_peers(self) -> None:
         assert self._engine is not None
         local_error: Exception | None = None
+        if self._rank == 0 and self._remote_engines:
+            logger.info(
+                "Connecting HIXL EPLB engine to %d peer ranks (timeout=%ds per peer).",
+                len(self._remote_engines),
+                _TRANSFER_TIMEOUT_SECONDS,
+            )
         for peer_rank, remote_engine in self._remote_engines.items():
             try:
                 self._check_status(
                     self._engine.connect(remote_engine, _TRANSFER_TIMEOUT_SECONDS * 1000),
-                    f"connect to rank {peer_rank}",
+                    f"connect to rank {peer_rank} ({remote_engine})",
                 )
             except Exception as error:
-                local_error = local_error or error
+                local_error = RuntimeError(
+                    f"HIXL EPLB failed to connect to rank {peer_rank} ({remote_engine}): {error}. "
+                    "Check HIXL/RDMA network connectivity or switch eplb_config.communicator to 'torch_gloo'."
+                )
+                local_error.__cause__ = error
+                break
         self._confirm_all_ranks(local_error, "connection")
 
     def _check_status(self, status: int, operation: str) -> None:

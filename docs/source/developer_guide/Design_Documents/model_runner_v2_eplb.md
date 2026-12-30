@@ -159,7 +159,7 @@ falling back mid-flight: ranks may disagree on transfer progress and live
 slots may already be in transition (see
 [RFC #17572](https://github.com/vllm-project/vllm-ascend/issues/17572)).
 
-Initialization confirms engine creation, registration, metadata exchange, and connection across ranks. Explicit shutdown drains every submitted request, disconnects peers, confirms that incoming connections are gone, deregisters memory, and finalizes the engine. Failed cleanup, including initialization rollback, retains the remaining handles and storage on a fatal exception chain and terminates the worker before registered memory is released.
+Initialization confirms engine creation, registration, metadata exchange, and connection across ranks, failing fast on the first unreachable HIXL peer with rank and endpoint diagnostics. Explicit shutdown drains every submitted request, disconnects peers, confirms that incoming connections are gone, deregisters memory, and finalizes the engine. Failed cleanup, including initialization rollback, retains the remaining handles and storage on a fatal exception chain and terminates the worker before registered memory is released.
 
 Only asynchronous EPLB is supported. The upstream worker publishes one layer
 at a time and waits for the model-runner thread to acknowledge consumption

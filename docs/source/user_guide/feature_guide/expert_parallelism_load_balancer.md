@@ -311,7 +311,10 @@ limits untouched.
 
 HIXL requires the CANN HIXL runtime and working device connectivity on every
 EPLB rank. HIXL initialization or runtime failures fail fast instead of
-falling back mid-flight, because ranks may disagree on transfer progress.
+falling back mid-flight, because ranks may disagree on transfer progress. If
+HIXL cannot connect to a peer rank, initialization stops on the first
+unreachable peer with the peer rank and endpoint and suggests switching to
+`torch_gloo`.
 
 #### EPLB Load Collection Phase
 
