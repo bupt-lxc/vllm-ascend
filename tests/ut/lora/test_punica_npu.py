@@ -63,9 +63,16 @@ def _make_wrapper(
     ("device_type", "max_lora_rank", "backend"),
     [
         (AscendDeviceType._310P, 8, lora_ops),
+        (AscendDeviceType._310P, 24, torch_ops),
+        (AscendDeviceType.A2, 1, torch_ops),
+        (AscendDeviceType.A2, 8, lora_ops),
+        (AscendDeviceType.A2, 16, lora_ops),
+        (AscendDeviceType.A2, 24, torch_ops),
+        (AscendDeviceType.A2, 32, lora_ops),
+        (AscendDeviceType.A2, 64, lora_ops),
+        (AscendDeviceType.A2, 96, torch_ops),
         (AscendDeviceType.A2, 128, torch_ops),
         (AscendDeviceType.A2, 256, torch_ops),
-        (AscendDeviceType.A2, 16, lora_ops),
         (AscendDeviceType.A3, 8, triton_ops),
         (AscendDeviceType.A3, 128, triton_ops),
         (AscendDeviceType.A3, 256, triton_ops),
@@ -107,8 +114,10 @@ def test_punica_init_selects_backend_and_capture_dispatch(
         )
     refresh.assert_called_once()
     assert wrapper.bgmv_shrink is backend.bgmv_shrink
+    assert wrapper.bgmv_expand is backend.bgmv_expand
     assert wrapper.bgmv_expand_slice is backend.bgmv_expand_slice
     assert wrapper.sgmv_shrink is backend.sgmv_shrink
+    assert wrapper.sgmv_expand is backend.sgmv_expand
     assert wrapper.sgmv_expand_slice is backend.sgmv_expand_slice
     wrapper.is_prefill = is_prefill
     expected_route = native_route if backend is lora_ops else capture_safe_route

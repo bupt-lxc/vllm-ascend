@@ -12,6 +12,9 @@ from vllm_ascend.lora.lora_ops import _LORA_WRAPPER_IDS, _LORA_WRAPPERS, _lora_i
 from vllm_ascend.lora.utils import refresh_all_lora_classes
 from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
 
+# AscendC bgmv_expand/sgmv_expand kernels only implement ranks 8, 16, 32, and 64.
+_ASCEND_CUSTOM_EXPAND_RANKS = (8, 16, 32, 64)
+
 
 # The platforms that are compatible with the PyTorch-native implementation can
 # inherit this class
@@ -36,7 +39,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         self._use_triton_lora = ascend_device_type in (AscendDeviceType.A3, AscendDeviceType.A5)
         self._use_torch_ops = not self._use_triton_lora and (
             not get_current_hardware_profile().supports(HardwareCapability.LORA_CUSTOM_OPS)
-            or (self.lora_config is not None and self.lora_config.max_lora_rank >= 128)
+            or (self.lora_config is not None and self.lora_config.max_lora_rank not in _ASCEND_CUSTOM_EXPAND_RANKS)
         )
         ops: ModuleType
         if self._use_triton_lora:
