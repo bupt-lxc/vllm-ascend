@@ -17,6 +17,7 @@ import vllm_ascend.lora.deepseek_v41 as d41
 import vllm_ascend.lora.utils as au
 from vllm_ascend.attention.dsa_v41 import AscendDSAV41Impl
 from vllm_ascend.models.deepseek_v41.engram.layer import AscendEngram
+from vllm_ascend.models.deepseek_v41.model import AscendDeepseekV41LLMForCausalLM
 from vllm_ascend.models.deepseek_v41.vl_model import AscendDeepseekV41ForCausalLM
 
 
@@ -165,6 +166,24 @@ def test_deepseek_v41_lora_mapping_and_engram_guard() -> None:
         se.moe_config = SimpleNamespace(tp_group=SimpleNamespace(world_size=2), is_sequence_parallel=is_sp)
         with pytest.raises(NotImplementedError, match="enable_shared_expert_dp"):
             se.parallel_mode()
+
+
+def test_deepseek_v41_llm_lora_mapping() -> None:
+    mapper = AscendDeepseekV41LLMForCausalLM.hf_to_vllm_mapper.get_rename_mapper()
+    pfx, out = "base_model.model.model.layers", "model.layers"
+    cases = [
+        ("base_model.model.lm_head.lora_A.weight", "lm_head", True),
+        ("base_model.model.layers.5.ffn.experts.w1.lora_A.weight", "model.layers.5.mlp.experts.w1", True),
+    ]
+    for w, d, s in (("w1", "gate_proj", "A"), ("w2", "down_proj", "B"), ("w3", "up_proj", "A")):
+        cases += [
+            (f"{pfx}.0.ffn.{w}.lora_{s}.weight", f"{out}.0.mlp.{d}", s == "A"),
+            (f"{pfx}.5.ffn.experts.{w}.lora_{s}.weight", f"{out}.5.mlp.experts.{w}", s == "A"),
+            (f"{pfx}.5.ffn.experts.12.{w}.lora_{s}.weight", f"{out}.5.mlp.experts.12.{d}", s == "A"),
+            (f"{pfx}.5.ffn.shared_experts.{w}.lora_{s}.weight", f"{out}.5.mlp.shared_experts.{d}", s == "A"),
+        ]
+    for raw_key, exp_mod, exp_a in cases:
+        assert parse_fine_tuned_lora_name(raw_key, mapper) == (exp_mod, exp_a)
 
 
 @pytest.mark.parametrize("shared_moe", [True, False])

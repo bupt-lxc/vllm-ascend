@@ -97,6 +97,7 @@ from vllm_ascend.core.kv_cache_dtype_handlers import INT8_SWA_BF16
 from vllm_ascend.core.kv_cache_interface import resolve_bounded_replay
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.lora.deepseek_v41 import DEEPSEEK_V41_HF_TO_ASCEND_REGEX
 from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_all_gather,
     sp_padding_mask,
@@ -2682,13 +2683,10 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
             # Engram scales land on ``weight_scale_inv`` rather than the generic
             # weight_scale produced by the suffix rule below.
             re.compile(r"\.engram\.embed\.scale$"): ".engram.embed.weight_scale_inv",
+            # Map dense and per-expert w1/w2/w3 while keeping unnumbered experts.w1/w2/w3 intact.
+            **dict(DEEPSEEK_V41_HF_TO_ASCEND_REGEX),
         },
-        # Checkpoint experts use ``ffn`` with ``w1/w2/w3``; the runtime uses
-        # ``mlp`` with ``gate/down/up``.
         orig_to_new_substr={
-            ".w1.": ".gate_proj.",
-            ".w2.": ".down_proj.",
-            ".w3.": ".up_proj.",
             "embed.": "embed_tokens.",
             ".attn.": ".self_attn.",
             ".ffn.": ".mlp.",

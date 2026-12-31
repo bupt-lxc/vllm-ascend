@@ -13,7 +13,7 @@ ENGRAM_WKV_LORA_UNSUPPORTED_REASON = (
     "LoRA on DeepSeek-V4.1 Engram wkv is not supported on Ascend. Drop engram.wkv from the adapter."
 )
 # HF text-backbone spellings -> Ascend module tree; unnumbered experts.w1/w2/w3 preserved for --enable-moe-shared-loras.
-_HF_TO_ASCEND_REGEX: tuple[tuple[re.Pattern[str], str], ...] = (
+DEEPSEEK_V41_HF_TO_ASCEND_REGEX: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?<!\.experts)(?<!^experts)\.w1(?=\.|$)"), ".gate_proj"),
     (re.compile(r"(?<!\.experts)(?<!^experts)\.w2(?=\.|$)"), ".down_proj"),
     (re.compile(r"(?<!\.experts)(?<!^experts)\.w3(?=\.|$)"), ".up_proj"),
@@ -29,7 +29,7 @@ _HF_TO_VL_PREFIX: tuple[tuple[str, str], ...] = (
 def build_deepseek_v41_lora_weights_mapper() -> WeightsMapper:
     """Map HF DeepSeek-V4.1 adapter keys onto the VL wrapper's language model."""
     return WeightsMapper(
-        orig_to_new_regex=dict(_HF_TO_ASCEND_REGEX),
+        orig_to_new_regex=dict(DEEPSEEK_V41_HF_TO_ASCEND_REGEX),
         orig_to_new_substr=dict(_HF_TO_ASCEND_SUBSTR),
         orig_to_new_prefix=dict(_HF_TO_VL_PREFIX),
     )
