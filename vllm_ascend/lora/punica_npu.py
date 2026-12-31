@@ -510,43 +510,41 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         assert self._single_lora_mask is not None
         adapter_mask = self._single_lora_mask[: x.size(0)]
 
-        if len(lora_b_stacked) == 1:
-            a_mat = lora_a_stacked[0][0, 0]
-            b_mat = lora_b_stacked[0][0, 0, : output_slices[0]].transpose(0, 1)
-            shrink = torch.matmul(x, a_mat.transpose(0, 1)).mul_(adapter_mask)
+        def _apply_slice(a_mat: torch.Tensor, b_mat: torch.Tensor, y_slice: torch.Tensor) -> None:
+            shrink_dtype = torch.promote_types(x.dtype, a_mat.dtype)
+            x_in = x if x.dtype == shrink_dtype else x.to(shrink_dtype)
+            a_in = a_mat if a_mat.dtype == shrink_dtype else a_mat.to(shrink_dtype)
+            shrink = torch.matmul(x_in, a_in.transpose(0, 1)).mul_(adapter_mask)
             if scale != 1.0:
                 shrink.mul_(scale)
-            delta = torch.matmul(shrink, b_mat)
-            if add_inputs:
-                y.add_(delta)
-            else:
-                y.copy_(delta)
-            return
-
-        if packed_lora_a is not None and packed_lora_b is not None:
-            shrink = torch.matmul(x, packed_lora_a[0, 0].transpose(0, 1)).mul_(adapter_mask)
-            if scale != 1.0:
-                shrink.mul_(scale)
-            delta = torch.matmul(shrink, packed_lora_b[0, 0])
-            if add_inputs:
-                y.add_(delta)
-            else:
-                y.copy_(delta)
-            return
-
-        offset = 0
-        for slice_idx, out_size in enumerate(output_slices):
-            a_mat = lora_a_stacked[slice_idx][0, 0]
-            b_mat = lora_b_stacked[slice_idx][0, 0, :out_size].transpose(0, 1)
-            shrink = torch.matmul(x, a_mat.transpose(0, 1)).mul_(adapter_mask)
-            if scale != 1.0:
-                shrink.mul_(scale)
-            delta = torch.matmul(shrink, b_mat)
-            y_slice = y[:, offset : offset + out_size]
+            expand_dtype = torch.promote_types(shrink.dtype, b_mat.dtype)
+            shrink_in = shrink if shrink.dtype == expand_dtype else shrink.to(expand_dtype)
+            b_in = b_mat if b_mat.dtype == expand_dtype else b_mat.to(expand_dtype)
+            delta = torch.matmul(shrink_in, b_in)
             if add_inputs:
                 y_slice.add_(delta)
             else:
                 y_slice.copy_(delta)
+
+        if len(lora_b_stacked) == 1:
+            _apply_slice(
+                lora_a_stacked[0][0, 0],
+                lora_b_stacked[0][0, 0, : output_slices[0]].transpose(0, 1),
+                y[:, : output_slices[0]],
+            )
+            return
+
+        if packed_lora_a is not None and packed_lora_b is not None:
+            _apply_slice(packed_lora_a[0, 0], packed_lora_b[0, 0], y[:, : sum(output_slices)])
+            return
+
+        offset = 0
+        for slice_idx, out_size in enumerate(output_slices):
+            _apply_slice(
+                lora_a_stacked[slice_idx][0, 0],
+                lora_b_stacked[slice_idx][0, 0, :out_size].transpose(0, 1),
+                y[:, offset : offset + out_size],
+            )
             offset += out_size
 
     def add_lora_fused_moe(

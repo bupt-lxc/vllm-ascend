@@ -371,9 +371,11 @@ def _try_lora_linear_triton(
     token_count = x.size(0)
     if token_count > _LORA_TRITON_MAX_TOKENS or x.dtype != torch.bfloat16 or y.dtype != torch.bfloat16:
         return False
+    if sum(output_slices) != y.size(1):
+        return False
 
     if len(lora_a_stacked) > 1:
-        if packed_lora_a is None or packed_lora_b is None or sum(output_slices) != y.size(1):
+        if packed_lora_a is None or packed_lora_b is None:
             return False
         a = packed_lora_a[0, 0]
         b = packed_lora_b[0, 0]

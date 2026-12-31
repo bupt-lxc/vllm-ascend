@@ -14,7 +14,7 @@
 # This file is a part of the vllm-ascend project.
 
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 import torch
@@ -191,3 +191,90 @@ def test_lora_linear_skips_when_wrapper_no_lora(single_lora_slot: bool) -> None:
         torch.testing.assert_close(y, expected, rtol=0, atol=0)
     finally:
         lora_ops._LORA_WRAPPERS.pop(wrapper_id, None)
+
+
+@pytest.mark.parametrize(
+    ("x_dtype", "w_dtype", "y_dtype", "x_val", "rank", "output_slices", "packed", "add_inputs"),
+    [
+        # 1 + 2^-10 is exact in FP32/FP16 but rounds to 1.0 in BF16, catching premature downcasting.
+        (torch.float32, torch.bfloat16, torch.float32, 1.0009765625, 4, [8], False, True),
+        (torch.bfloat16, torch.bfloat16, torch.bfloat16, 1.0, 16, [8], False, True),
+        (torch.float16, torch.bfloat16, torch.bfloat16, 1.0, 4, [4, 4], True, False),
+        (torch.float32, torch.bfloat16, torch.float32, 1.0009765625, 16, [4, 4], False, True),
+    ],
+)
+def test_single_slot_linear_matmul_handles_padding_mixed_dtype_and_large_rank(
+    x_dtype: torch.dtype,
+    w_dtype: torch.dtype,
+    y_dtype: torch.dtype,
+    x_val: float,
+    rank: int,
+    output_slices: list[int],
+    packed: bool,
+    add_inputs: bool,
+) -> None:
+    from vllm_ascend.lora.punica_npu import PunicaWrapperNPU
+
+    wrapper = object.__new__(PunicaWrapperNPU)
+    wrapper.no_lora = False
+    wrapper._single_lora_slot = True
+    wrapper._use_triton_lora = False
+    wrapper._single_lora_mask = torch.tensor([[1.0], [0.0]], dtype=w_dtype)
+    wrapper._lora_linear_kernel = Mock()
+    wrapper_id = next(lora_ops._LORA_WRAPPER_IDS)
+    lora_ops._LORA_WRAPPERS[wrapper_id] = wrapper
+
+    total_out = sum(output_slices)
+    y = torch.full((2, total_out + 3), 2.0, dtype=y_dtype)
+    x = torch.full((2, 4), x_val, dtype=x_dtype)
+    a = [torch.full((1, 1, rank, 4), 0.5, dtype=w_dtype) for _ in output_slices]
+    b = [torch.full((1, 1, s, rank), 0.25, dtype=w_dtype) for s in output_slices]
+    packed_a = torch.full((1, 1, len(output_slices) * rank, 4), 0.5, dtype=w_dtype) if packed else None
+    packed_b = torch.zeros((1, 1, len(output_slices) * rank, total_out), dtype=w_dtype) if packed else None
+    if packed_b is not None:
+        offset = 0
+        for idx, s in enumerate(output_slices):
+            packed_b[0, 0, idx * rank : (idx + 1) * rank, offset : offset + s] = 0.25
+            offset += s
+
+    expected_delta = 4 * x_val * 0.5 * rank * 0.25 * 0.5
+    expected = y.clone()
+    if add_inputs:
+        expected[0, :total_out] += expected_delta
+    else:
+        expected[0, :total_out] = expected_delta
+        expected[1, :total_out] = 0.0
+
+    try:
+        with patch.object(lora_ops, "_try_lora_linear_triton", return_value=False):
+            lora_ops.lora_linear(wrapper_id, y, x, a, b, 0.5, output_slices, packed_a, packed_b, add_inputs)
+        wrapper._lora_linear_kernel.assert_not_called()
+        torch.testing.assert_close(y, expected, rtol=0, atol=0)
+    finally:
+        lora_ops._LORA_WRAPPERS.pop(wrapper_id, None)
+
+
+@pytest.mark.parametrize(("output_width", "expected"), [(8, True), (11, False)])
+def test_try_lora_linear_triton_checks_single_slice_output_width(output_width: int, expected: bool) -> None:
+    wrapper = SimpleNamespace(
+        _single_lora_mask=torch.ones(2, 1, dtype=torch.bfloat16),
+        _lora_triton_workspaces={},
+    )
+    x = torch.ones(2, 8, dtype=torch.bfloat16)
+    y = torch.zeros(2, output_width, dtype=torch.bfloat16)
+    a = [torch.ones(1, 1, 8, 8, dtype=torch.bfloat16)]
+    b = [torch.ones(1, 1, 8, 8, dtype=torch.bfloat16)]
+    fake_triton = SimpleNamespace(cdiv=lambda n, d: (n + d - 1) // d)
+    shrink_kernel = MagicMock()
+    expand_kernel = MagicMock()
+
+    with (
+        patch.object(lora_ops, "_HAS_TRITON", True),
+        patch.object(lora_ops, "_lora_is_capturing", return_value=True),
+        patch.object(lora_ops, "triton", fake_triton, create=True),
+        patch.object(lora_ops, "_lora_shrink_splitk_kernel", shrink_kernel, create=True),
+        patch.object(lora_ops, "_lora_expand_kernel", expand_kernel, create=True),
+    ):
+        assert lora_ops._try_lora_linear_triton(wrapper, y, x, a, b, 1.0, [8], None, None) is expected
+    assert shrink_kernel.__getitem__.call_count == int(expected)
+    assert expand_kernel.__getitem__.call_count == int(expected)
