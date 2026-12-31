@@ -26,6 +26,7 @@ from torch import nn
 from transformers import PretrainedConfig
 from vllm.config import LoRAConfig
 from vllm.lora.layers import MergedColumnParallelLinearWithLoRA
+from vllm.lora.layers.base import BaseLayerWithLoRA
 from vllm.lora.layers.custom_layer import Glm5NextIndexerWkWeightsWithLoRA
 from vllm.lora.model_manager import LoRAModelManager
 from vllm.lora.request import LoRARequest
@@ -46,6 +47,7 @@ from vllm_ascend.lora.utils import (
     AscendRowParallelLinearWithLoRA,
     AscendUnshardedMergedSubclassWithLoRA,
     AscendVariableSliceWithLoRA,
+    finalize_mla_lora,
     refresh_all_lora_classes,
     register_lora_wrappers,
 )
@@ -55,6 +57,7 @@ from vllm_ascend.ops.linear import (
     AscendRowParallelLinear,
 )
 from vllm_ascend.ops.linear_op import OProjRowParallelOp
+from vllm_ascend.ops.mla import AscendMultiHeadLatentAttention, IndexerWrapper
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 
 
@@ -88,6 +91,59 @@ def test_kda_lora_load_preserves_replicated_b() -> None:
         expected = source if i in replicated else source.chunk(tp_size)[tp_rank]
         torch.testing.assert_close(wrapper.lora_b_stacked[i][0, 0], expected, rtol=0, atol=0)
         torch.testing.assert_close(wrapper.lora_a_stacked[i][0, 0], a[i], rtol=0, atol=0)
+
+
+def test_finalize_mla_lora_rebinds_indexer_projections() -> None:
+    class AddDelta(BaseLayerWithLoRA):
+        def __init__(self, base_layer: nn.Module, delta: float) -> None:
+            nn.Module.__init__(self)
+            self.base_layer = base_layer
+            self.delta = delta
+
+        def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+            return self.base_layer(hidden_states) + self.delta
+
+    def make_indexer(wq_b: nn.Module, wk: nn.Module, *, outer_wq_b: nn.Module | None = None) -> IndexerWrapper:
+        indexer = object.__new__(IndexerWrapper)
+        nn.Module.__init__(indexer)
+        indexer.wq_b = outer_wq_b or wq_b
+        indexer.wk_weights_proj = wk
+        indexer.impl = SimpleNamespace(wq_b=wq_b, wk_weights_proj=wk)
+        return indexer
+
+    base_wq, unwrapped_wk = nn.Identity(), nn.Identity()
+    unwrapped_wq, base_wk = nn.Identity(), nn.Identity()
+    wrapped_wq, wrapped_wk = AddDelta(base_wq, 1.0), AddDelta(base_wk, 2.0)
+
+    direct = make_indexer(base_wq, unwrapped_wk, outer_wq_b=wrapped_wq)
+    mla_indexer = make_indexer(unwrapped_wq, base_wk)
+    mla = object.__new__(AscendMultiHeadLatentAttention)
+    nn.Module.__init__(mla)
+    mla.mla_attn = SimpleNamespace(impl=SimpleNamespace(indexer=mla_indexer))
+
+    model = nn.Module()
+    model.indexer = direct
+    model.mla = mla
+    manager = SimpleNamespace(
+        modules={"indexer.wq_b": wrapped_wq, "mla.indexer.wk_weights_proj": wrapped_wk},
+        lora_config=None,
+        unsupported_lora_modules=set(),
+    )
+    lora_manager = SimpleNamespace(_adapter_manager=manager)
+
+    def assert_bound() -> None:
+        assert direct.wq_b is direct.impl.wq_b is wrapped_wq
+        assert direct.wk_weights_proj is direct.impl.wk_weights_proj is unwrapped_wk
+        assert mla_indexer.wq_b is mla_indexer.impl.wq_b is unwrapped_wq
+        assert mla_indexer.wk_weights_proj is mla_indexer.impl.wk_weights_proj is wrapped_wk
+
+    finalize_mla_lora(model, pp_group=None, lora_manager=lora_manager)
+    assert_bound()
+    hidden_states = torch.ones(2, 2)
+    torch.testing.assert_close(direct.impl.wq_b(hidden_states), torch.full_like(hidden_states, 2.0))
+    torch.testing.assert_close(mla_indexer.impl.wk_weights_proj(hidden_states), torch.full_like(hidden_states, 3.0))
+    finalize_mla_lora(model, pp_group=None, lora_manager=lora_manager)
+    assert_bound()
 
 
 @pytest.mark.parametrize(

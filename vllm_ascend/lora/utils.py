@@ -108,8 +108,8 @@ def finalize_mla_lora(
     lora_manager: Any = None,
 ) -> None:
     """Bind MLA/DSA projections, record KV-B exclusions, and install LoRA load guards in one pass."""
-    from vllm_ascend.attention.projection_binding import rebind_mla_projections
-    from vllm_ascend.ops.mla import AscendMultiHeadLatentAttention
+    from vllm_ascend.attention.projection_binding import rebind_indexer_projections, rebind_mla_projections
+    from vllm_ascend.ops.mla import AscendMultiHeadLatentAttention, IndexerWrapper
 
     manager = cast("LoRAModelManager", getattr(lora_manager, "_adapter_manager", None) or model.lora_manager)
     wrapped_modules = getattr(manager, "modules", None) or {}
@@ -124,8 +124,14 @@ def finalize_mla_lora(
     skipped_unsupported: dict[str, str] = {}
     logged_reasons: set[str] = set()
     for name, module in model.named_modules():
+        if wrappers and isinstance(module, IndexerWrapper):
+            rebind_indexer_projections(module, wrappers)
         if isinstance(module, AscendMultiHeadLatentAttention):
             rebind_mla_projections(module.mla_attn.impl, wrappers)
+            if wrappers:
+                indexer = getattr(module.mla_attn.impl, "indexer", None)
+                if indexer is not None:
+                    rebind_indexer_projections(indexer, wrappers)
         if wrappers:
             rebind_dsa_projection_module(module, wrappers)
         if name and name not in wrapped_modules:
