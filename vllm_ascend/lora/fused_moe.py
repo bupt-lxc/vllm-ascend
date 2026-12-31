@@ -613,6 +613,7 @@ class AscendFusedMoE3DWithLoRA(AscendFusedMoEWithLoRA, FusedMoE3DWithLoRA):
         AscendFusedMoEWithLoRA.__init__(self, base_layer)
         # Override: 3D MoE LoRA uses a single w13 slice.
         self._w13_slices = 1
+        self.n_slices = self.local_num_experts * (self._w13_slices + 1)
 
 
 # ----------------------------------------------------------------------

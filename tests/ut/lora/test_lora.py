@@ -95,6 +95,17 @@ def test_ascend_fused_moe_lora_omits_shared_experts_attr_when_absent() -> None:
     assert wrapper.n_slices == 256 * 2
 
 
+def test_ascend_fused_moe_3d_lora_recomputes_n_slices() -> None:
+    with (
+        patch("vllm_ascend.lora.fused_moe._assert_ascend_moe_lora_supported"),
+        patch("vllm_ascend.lora.fused_moe._get_lora_device", return_value=torch.device("cpu")),
+    ):
+        wrapper = AscendFusedMoE3DWithLoRA(_make_base_layer())
+
+    assert wrapper._w13_slices == 1
+    assert wrapper.n_slices == 256 * 2
+
+
 def test_set_mapping_publishes_context_on_base_layer() -> None:
     base_layer = _make_base_layer()
     base_layer.set_lora_context = Mock()
