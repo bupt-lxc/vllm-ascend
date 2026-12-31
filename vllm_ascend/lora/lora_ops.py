@@ -62,7 +62,7 @@ def bgmv_expand(
         lora_indices_tensor,
         output_tensor,
         0,
-        output_tensor.size(1),
+        min(lora_b_weights.size(-2), output_tensor.size(1)),
     )
     return output_tensor
 
@@ -118,7 +118,7 @@ def sgmv_expand(
         seq_len_tensor,
         output_tensor,
         0,
-        output_tensor.size(1),
+        min(lora_b_weights.size(-2), output_tensor.size(1)),
     )
     return output_tensor
 

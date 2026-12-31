@@ -38,15 +38,43 @@ def test_bgmv_shrink_forwards_scale_in_kernel_order() -> None:
     shrink.assert_called_once_with(inputs, weights, indices, output, 0.5)
 
 
-def test_bgmv_expand_uses_full_output_width_and_drops_add_inputs() -> None:
+@pytest.mark.parametrize("expand_name", ["bgmv_expand", "sgmv_expand"])
+@pytest.mark.parametrize(
+    ("weight_shape", "output_width", "expected_width"),
+    [
+        ((2, 1, 12, 8), 16, 12),
+        ((2, 16, 8), 10, 10),
+    ],
+)
+def test_expand_forwards_bounded_output_width(
+    expand_name: str, weight_shape: tuple[int, ...], output_width: int, expected_width: int
+) -> None:
     expand = Mock(return_value=None)
     inputs = torch.ones(2, 8)
-    weights = torch.ones(3, 16, 8)
-    output = torch.zeros(2, 16)
+    weights = torch.ones(weight_shape)
+    output = torch.zeros(2, output_width)
     indices = torch.tensor([1, 0])
-    with _patch_c_ascend(bgmv_expand=expand):
-        assert lora_ops.bgmv_expand(inputs, weights, output, indices, add_inputs=False) is output
-    expand.assert_called_once_with(inputs, weights, indices, output, 0, 16)
+    with _patch_c_ascend(**{expand_name: expand}):
+        if expand_name == "bgmv_expand":
+            result = lora_ops.bgmv_expand(inputs, weights, output, indices, add_inputs=False)
+            expected_args = (inputs, weights, indices, output, 0, expected_width)
+        else:
+            seq_len = torch.tensor([1, 1])
+            result = lora_ops.sgmv_expand(
+                inputs,
+                weights,
+                output,
+                torch.tensor([0, 1]),
+                seq_len,
+                indices,
+                2,
+                1,
+                2,
+                add_inputs=True,
+            )
+            expected_args = (inputs, weights, indices, seq_len, output, 0, expected_width)
+    assert result is output
+    expand.assert_called_once_with(*expected_args)
 
 
 def test_bgmv_expand_slice_forwards_offset_and_size() -> None:
